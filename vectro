@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =======================================================================
 # Titel:     Vectro - Scan
-# Version:   1.0.6 (Duplex ADF Support: Hardware DADF & Manual Duplex Wizard)
+# Version:   1.0.7 (eSCL Network Priority + Hardware/Manual Duplex)
 # Autor:     Nightworker / Gemini
 # =======================================================================
 import sys
@@ -157,6 +157,21 @@ DEFAULT_PROFILES = {
 }
 
 
+def is_escl_device(dev_tuple):
+    """Prüft allgemein, ob ein SANE-Geräteeintrag ein eSCL-/AirScan-Gerät ist."""
+    if not dev_tuple:
+        return False
+    parts = [str(x).lower() for x in dev_tuple if x is not None]
+    combined = " ".join(parts)
+    dev_id = parts[0] if len(parts) > 0 else ""
+    return (
+        dev_id.startswith("escl:")
+        or dev_id.startswith("airscan:")
+        or "escl" in combined
+        or "airscan" in combined
+    )
+
+
 def get_pixmap_icon(icon_name):
     """Sucht nach PNG-Icons im AppImage-Kontext, Systempfad oder lokalen Ordner."""
     app_dir = os.environ.get("APPDIR")
@@ -256,7 +271,7 @@ class ScanWorker(QThread):
 
     def _configure_adf_source_and_duplex(self, dev, want_duplex):
         """
-        Konfiguriert ADF und Duplex für verschiedene SANE-Treiber (eSCL, Ricoh, Brother, Canon, HP, Fujitsu).
+        Konfiguriert ADF und Duplex für verschiedene SANE-Treiber (eSCL, Netzwerk, USB).
         Gibt True zurück, wenn echter Hardware-Duplex aktiviert werden konnte, sonst False.
         """
         hardware_duplex_enabled = False
@@ -270,7 +285,6 @@ class ScanWorker(QThread):
             pass
 
         if want_duplex:
-            # 1. Prüfen, ob 'source' direkte Duplex-Einträge anbietet (z. B. "ADF Duplex", "Automatic Document Feeder(left aligned,Duplex)")
             duplex_source_match = None
             for src in available_sources:
                 s_low = str(src).lower()
@@ -285,7 +299,6 @@ class ScanWorker(QThread):
                 except Exception as e:
                     print(f"Konnte Duplex-Source '{duplex_source_match}' nicht setzen: {e}")
 
-            # 2. Falls nicht über 'source' gewählt, Standard-ADF setzen und separate Duplex-Optionen prüfen
             if not hardware_duplex_enabled:
                 adf_source_match = None
                 for src in available_sources:
@@ -298,7 +311,6 @@ class ScanWorker(QThread):
                 except Exception:
                     pass
 
-                # Bekannte SANE-Optionen für Hardware-Duplex prüfen
                 for opt_name in ('duplex', 'adf_mode', 'adf-mode', 'scan_side', 'scan-side'):
                     if hasattr(dev, opt_name):
                         try:
@@ -317,7 +329,6 @@ class ScanWorker(QThread):
                     if hardware_duplex_enabled:
                         break
         else:
-            # Simplex-ADF erzwingen
             simplex_source_match = None
             for src in available_sources:
                 s_low = str(src).lower()
@@ -367,9 +378,10 @@ class ScanWorker(QThread):
                 except Exception as e:
                     print(f"Hinweis beim Setzen der Scan-Quelle: {e}")
 
+            is_escl = "escl" in str(self.device_name).lower() or "airscan" in str(self.device_name).lower()
+
             if self.action_type == 'preview':
                 dev.resolution = 75
-                is_escl = "escl" in self.device_name.lower()
                 if not is_escl:
                     try:
                         if hasattr(dev, 'tl_x_range') and hasattr(dev, 'tl_y_range'):
@@ -388,9 +400,8 @@ class ScanWorker(QThread):
 
             elif self.action_type == 'single_page':
                 dev.resolution = self.options.get("dpi", 300)
-                is_escl = "escl" in self.device_name.lower()
-                selected_source = self.options.get("source", "Flatbed").upper()
-                is_transparency = "TRANSPARENCY" in selected_source or "TPU" in selected_source
+                selected_source_upper = self.options.get("source", "Flatbed").upper()
+                is_transparency = "TRANSPARENCY" in selected_source_upper or "TPU" in selected_source_upper
                 selection = self.extra_params.get("selection")
                 has_preview = self.extra_params.get("has_preview", False)
 
@@ -453,16 +464,15 @@ class ScanWorker(QThread):
 
             elif self.action_type == 'adf':
                 want_duplex = self.options.get("duplex", False)
-                manual_pass = self.extra_params.get("manual_pass", 0)  # 0=normal/Vorderseite, 2=Rückseite
+                manual_pass = self.extra_params.get("manual_pass", 0)
 
-                # Beim manuellen 2. Durchgang erzwingen wir Simplex-ADF
                 effective_duplex = want_duplex if manual_pass == 0 else False
                 hw_duplex = self._configure_adf_source_and_duplex(dev, effective_duplex)
 
                 dev.resolution = self.options.get("dpi", 300)
                 scanned_pages = []
 
-                page_limit = 200  # Sicherheitsschleife (bei Duplex bis zu 100 Blätter = 200 Seiten)
+                page_limit = 200
                 for _ in range(page_limit):
                     try:
                         self._apply_full_adf_area(dev)
@@ -1161,11 +1171,9 @@ class ScannerApp(QMainWindow):
         # === RECHTER BEREICH (Vorschau + Thumbnail-Leiste) ===
         right_splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # 1. Haupt-Vorschau
         self.preview_view = PreviewGraphicsView()
         right_splitter.addWidget(self.preview_view)
 
-        # 2. Thumbnail-Seitenleiste für erfasste Seiten
         thumb_container = QWidget()
         thumb_layout = QVBoxLayout(thumb_container)
         thumb_layout.setContentsMargins(0, 0, 0, 0)
@@ -1211,11 +1219,35 @@ class ScannerApp(QMainWindow):
 
         self.load_profile(self.profile_combo.currentText())
 
+    def _select_preferred_device_index(self):
+        """
+        Wählt standardmäßig ein eSCL-Gerät aus, falls vorhanden (ideal für Netzwerkscanner
+        unter Linux Mint / Debian 13), lässt aber alle anderen Geräte unverändert wählbar.
+        """
+        for idx, dev in enumerate(self.devices):
+            if is_escl_device(dev):
+                return idx
+        return 0 if self.devices else -1
+
     def populate_devices(self):
         self.device_combo.clear()
         if self.devices:
             for dev in self.devices:
-                self.device_combo.addItem(f"{dev[1]} {dev[2]}", dev[0])
+                vendor = dev[1] if len(dev) > 1 and dev[1] else ""
+                model = dev[2] if len(dev) > 2 and dev[2] else ""
+                dev_id = dev[0] if len(dev) > 0 else ""
+
+                label = f"{vendor} {model}".strip()
+                if is_escl_device(dev) and "escl" not in label.lower():
+                    label = f"eSCL {label}".strip()
+                if not label:
+                    label = str(dev_id)
+
+                self.device_combo.addItem(label, dev_id)
+
+            preferred_idx = self._select_preferred_device_index()
+            if preferred_idx >= 0:
+                self.device_combo.setCurrentIndex(preferred_idx)
         else:
             self.device_combo.addItem("Demo / Kein Scanner gefunden", None)
 
@@ -1414,7 +1446,6 @@ class ScannerApp(QMainWindow):
 
             if not valid_raw:
                 if manual_pass == 2 and self.manual_duplex_front_pages:
-                    # Rückseiten wurden abgebrochen/leer -> Vorderseiten trotzdem übernehmen
                     for img in self.manual_duplex_front_pages:
                         self.scanned_pages.append(img)
                     self.manual_duplex_front_pages.clear()
@@ -1426,7 +1457,6 @@ class ScannerApp(QMainWindow):
                 )
                 return
 
-            # Fall A: Manueller Duplex – 1. Durchgang (Vorderseiten) auf einem Simplex-ADF
             if want_duplex and not hw_duplex and manual_pass == 0:
                 front_processed = []
                 for raw in valid_raw:
@@ -1457,13 +1487,11 @@ class ScannerApp(QMainWindow):
                         self.thumbnail_list.setCurrentRow(len(self.scanned_pages) - 1)
                     return
 
-            # Fall B: Manueller Duplex – 2. Durchgang (Rückseiten mit Vorderseiten verzahnen)
             if manual_pass == 2 and self.manual_duplex_front_pages:
                 back_processed = []
                 for raw in valid_raw:
                     back_processed.extend(self._prepare_processed_page(raw, force_deskew=True))
 
-                # Stapel wurde gewendet -> letzte Rückseite gehört zur ersten Vorderseite
                 back_reversed = list(reversed(back_processed))
                 fronts = self.manual_duplex_front_pages
                 merged = []
@@ -1490,7 +1518,6 @@ class ScannerApp(QMainWindow):
                 )
                 return
 
-            # Fall C: Normaler Simplex-ADF oder echter Hardware-Duplex
             pages_scanned = 0
             for raw in valid_raw:
                 self.process_and_add_image(raw, force_deskew=True)
