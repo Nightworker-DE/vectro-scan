@@ -28,7 +28,7 @@
 
 ### Option 1: Installation über das fertige `.deb`-Paket (Empfohlen)
 
-Lade die aktuelle `.deb`-Datei aus den [GitHub Releases](https://github.com/DEIN-BENUTZERNAME/vectro-scan/releases) herunter und installiere sie über `apt` (dadurch werden alle benötigten System- und Python-Pakete automatisch mitinstalliert):
+Lade die aktuelle `.deb`-Datei aus den [GitHub Releases](https://github.com/Nightworker-DE/vectro-scan/releases) herunter und installiere sie über `apt` (dadurch werden alle benötigten System- und Python-Pakete automatisch mitinstalliert):
 
 ```bash
 sudo apt update
