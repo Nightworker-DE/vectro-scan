@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =======================================================================
 # Titel:     Vectro - Scan
-# Version:   1.0.7 (eSCL Network Priority + Hardware/Manual Duplex)
+# Version:   1.0.7 (eSCL Network Priority + Hardware/Manual Duplex + TPU Fix)
 # Autor:     Nightworker / Gemini
 # =======================================================================
 import sys
@@ -172,6 +172,11 @@ def is_escl_device(dev_tuple):
     )
 
 
+def is_transparency_source_name(source_name):
+    s = str(source_name or "").upper()
+    return any(token in s for token in ("TRANSPARENCY", "TPU", "FILM", "NEGATIVE", "NEGATIV", "SLIDE", "DIA"))
+
+
 def get_pixmap_icon(icon_name):
     """Sucht nach PNG-Icons im AppImage-Kontext, Systempfad oder lokalen Ordner."""
     app_dir = os.environ.get("APPDIR")
@@ -241,6 +246,29 @@ class ScanWorker(QThread):
         self.device_name = device_name
         self.options = options
         self.extra_params = extra_params or {}
+
+    def _resolve_source_value(self, dev, desired_source):
+        """
+        Ermittelt den passenden Quellwert im SANE-Backend.
+        Bevorzugt exakte Treffer (wie 'Transparency'), matcht bei Durchlicht aber
+        auch alternative Backend-Bezeichnungen wie 'Transparency Unit' oder 'TPU'.
+        """
+        desired = str(desired_source or "Flatbed").strip()
+        try:
+            if hasattr(dev, "opt") and "source" in dev.opt:
+                constraint = getattr(dev.opt["source"], "constraint", None)
+                if isinstance(constraint, (list, tuple)) and constraint:
+                    for item in constraint:
+                        if str(item).lower() == desired.lower():
+                            return item
+
+                    if is_transparency_source_name(desired):
+                        for item in constraint:
+                            if is_transparency_source_name(item):
+                                return item
+        except Exception as e:
+            print(f"Hinweis beim Auslesen der SANE-Quellen: {e}")
+        return desired
 
     def _apply_full_adf_area(self, dev):
         """Setzt den Scanbereich für ADF auf volle Fläche / max. DIN A4."""
@@ -366,17 +394,20 @@ class ScanWorker(QThread):
                 self.run_demo_mode()
                 return
 
+            selected_source = self.options.get("source", "Flatbed")
+            is_transparency = is_transparency_source_name(selected_source)
+
+            if self.action_type != 'adf' and hasattr(dev, 'source'):
+                resolved_source = self._resolve_source_value(dev, selected_source)
+                try:
+                    dev.source = resolved_source
+                except Exception as e:
+                    print(f"Hinweis beim Setzen der Scan-Quelle '{resolved_source}': {e}")
+
             try:
                 dev.mode = self.options.get("mode", "color")
             except Exception:
                 pass
-
-            selected_source = self.options.get("source", "Flatbed")
-            if self.action_type != 'adf' and hasattr(dev, 'source'):
-                try:
-                    dev.source = selected_source
-                except Exception as e:
-                    print(f"Hinweis beim Setzen der Scan-Quelle: {e}")
 
             is_escl = "escl" in str(self.device_name).lower() or "airscan" in str(self.device_name).lower()
 
@@ -400,8 +431,6 @@ class ScanWorker(QThread):
 
             elif self.action_type == 'single_page':
                 dev.resolution = self.options.get("dpi", 300)
-                selected_source_upper = self.options.get("source", "Flatbed").upper()
-                is_transparency = "TRANSPARENCY" in selected_source_upper or "TPU" in selected_source_upper
                 selection = self.extra_params.get("selection")
                 has_preview = self.extra_params.get("has_preview", False)
 
@@ -1000,13 +1029,11 @@ class ScannerApp(QMainWindow):
         self.setCentralWidget(main_widget)
         main_layout = QHBoxLayout(main_widget)
 
-        # === LINKE SEITENLEISTE (Steuerung) ===
         sidebar_layout = QVBoxLayout()
         sidebar_widget = QWidget()
         sidebar_widget.setFixedWidth(340)
         sidebar_widget.setLayout(sidebar_layout)
 
-        # 1. Profile
         profile_group = QGroupBox("Scan-Profil")
         prof_layout = QHBoxLayout()
         self.profile_combo = QComboBox()
@@ -1023,7 +1050,6 @@ class ScannerApp(QMainWindow):
         profile_group.setLayout(prof_layout)
         sidebar_layout.addWidget(profile_group)
 
-        # 2. Hardware / Einstellungen
         hw_group = QGroupBox("Hardware")
         hw_layout = QFormLayout()
         self.device_combo = QComboBox()
@@ -1056,7 +1082,6 @@ class ScannerApp(QMainWindow):
         hw_group.setLayout(hw_layout)
         sidebar_layout.addWidget(hw_group)
 
-        # 3. Optimierung & OCR
         proc_group = QGroupBox("Optimierung, OCR & Film")
         proc_layout = QVBoxLayout()
 
@@ -1097,7 +1122,6 @@ class ScannerApp(QMainWindow):
         proc_group.setLayout(proc_layout)
         sidebar_layout.addWidget(proc_group)
 
-        # 4. Mehrseiten-Steuerung & Buttons
         scan_group = QGroupBox("Aktionen")
         scan_layout = QVBoxLayout()
 
@@ -1168,7 +1192,6 @@ class ScannerApp(QMainWindow):
         sidebar_layout.addWidget(scan_group)
         sidebar_layout.addStretch()
 
-        # === RECHTER BEREICH (Vorschau + Thumbnail-Leiste) ===
         right_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.preview_view = PreviewGraphicsView()
@@ -1220,10 +1243,6 @@ class ScannerApp(QMainWindow):
         self.load_profile(self.profile_combo.currentText())
 
     def _select_preferred_device_index(self):
-        """
-        Wählt standardmäßig ein eSCL-Gerät aus, falls vorhanden (ideal für Netzwerkscanner
-        unter Linux Mint / Debian 13), lässt aber alle anderen Geräte unverändert wählbar.
-        """
         for idx, dev in enumerate(self.devices):
             if is_escl_device(dev):
                 return idx
@@ -1383,7 +1402,6 @@ class ScannerApp(QMainWindow):
         self.active_worker.start()
 
     def _prepare_processed_page(self, scanned_img, is_cropped=False, force_deskew=False):
-        """Wendet Bildoptimierung auf eine einzelne gescannte Seite an."""
         if scanned_img.mode != "RGB":
             scanned_img = scanned_img.convert("RGB")
 
