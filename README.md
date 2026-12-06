@@ -32,7 +32,7 @@ Lade die aktuelle `.deb`-Datei aus den [GitHub Releases](https://github.com/Nigh
 
 ```bash
 sudo apt update
-sudo apt install ./vectro_*_all.deb
+sudo apt install ./vectro*.deb
 ```
 
 Anschließend kann die Anwendung über das Anwendungsmenü oder im Terminal gestartet werden:
