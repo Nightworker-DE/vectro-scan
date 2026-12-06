@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =======================================================================
 # Titel:     Vectro - Scan
-# Version:   1.0.7 (eSCL Network Priority + Hardware/Manual Duplex + TPU Fix)
+# Version:   1.0.10 (Fix: Automatischer Duplex-Reset beim Abwählen + saubere 90°/180° Drehung & Sortierung)
 # Autor:     Nightworker / Gemini
 # =======================================================================
 import sys
@@ -157,6 +157,15 @@ DEFAULT_PROFILES = {
 }
 
 
+def pil_to_qpixmap(pil_img):
+    """Konvertiert ein PIL-Bild speichersicher in ein QPixmap."""
+    rgba_img = pil_img.convert("RGBA")
+    im_data = rgba_img.tobytes("raw", "RGBA")
+    bytes_per_line = rgba_img.width * 4
+    qim = QImage(im_data, rgba_img.width, rgba_img.height, bytes_per_line, QImage.Format.Format_RGBA8888).copy()
+    return QPixmap.fromImage(qim)
+
+
 def is_escl_device(dev_tuple):
     """Prüft allgemein, ob ein SANE-Geräteeintrag ein eSCL-/AirScan-Gerät ist."""
     if not dev_tuple:
@@ -248,11 +257,6 @@ class ScanWorker(QThread):
         self.extra_params = extra_params or {}
 
     def _resolve_source_value(self, dev, desired_source):
-        """
-        Ermittelt den passenden Quellwert im SANE-Backend.
-        Bevorzugt exakte Treffer (wie 'Transparency'), matcht bei Durchlicht aber
-        auch alternative Backend-Bezeichnungen wie 'Transparency Unit' oder 'TPU'.
-        """
         desired = str(desired_source or "Flatbed").strip()
         try:
             if hasattr(dev, "opt") and "source" in dev.opt:
@@ -271,7 +275,6 @@ class ScanWorker(QThread):
         return desired
 
     def _apply_full_adf_area(self, dev):
-        """Setzt den Scanbereich für ADF auf volle Fläche / max. DIN A4."""
         if hasattr(dev, 'tl_x'):
             try:
                 dev.tl_x = 0.0
@@ -298,10 +301,6 @@ class ScanWorker(QThread):
                 pass
 
     def _configure_adf_source_and_duplex(self, dev, want_duplex):
-        """
-        Konfiguriert ADF und Duplex für verschiedene SANE-Treiber (eSCL, Netzwerk, USB).
-        Gibt True zurück, wenn echter Hardware-Duplex aktiviert werden konnte, sonst False.
-        """
         hardware_duplex_enabled = False
         available_sources = []
 
@@ -397,6 +396,48 @@ class ScanWorker(QThread):
             selected_source = self.options.get("source", "Flatbed")
             is_transparency = is_transparency_source_name(selected_source)
 
+            if self.action_type == 'reset_duplex':
+                self._configure_adf_source_and_duplex(dev, want_duplex=False)
+                try:
+                    dev.resolution = 150
+                except Exception:
+                    pass
+                try:
+                    dev.mode = "color"
+                except Exception:
+                    pass
+                try:
+                    self._apply_full_adf_area(dev)
+                    dev.start()
+                    time.sleep(0.3)
+                    _ = dev.snap()
+                except Exception as e:
+                    # Wenn kein Blatt im ADF liegt oder der Scanner den Job abschließt,
+                    # ist das beim Reset erwartet – danach Gerät kurz neu öffnen/Quelle setzen.
+                    print(f"ADF-Reset Hinweis: {e}")
+                finally:
+                    try:
+                        dev.close()
+                    except Exception:
+                        pass
+                    dev = None
+
+                # Nach dem ADF-Reset das Gerät sauber öffnen und die Zielquelle setzen
+                try:
+                    if self.device_name:
+                        dev = sane.open(self.device_name)
+                    if dev:
+                        self._configure_adf_source_and_duplex(dev, want_duplex=False)
+                        target_src = self.options.get("target_source") or selected_source
+                        if hasattr(dev, "source") and target_src:
+                            resolved_source = self._resolve_source_value(dev, target_src)
+                            dev.source = resolved_source
+                except Exception as e:
+                    print(f"Hinweis beim Zurücksetzen der Quelle nach ADF-Reset: {e}")
+
+                self.finished.emit(('reset_duplex', True))
+                return
+
             if self.action_type != 'adf' and hasattr(dev, 'source'):
                 resolved_source = self._resolve_source_value(dev, selected_source)
                 try:
@@ -479,12 +520,13 @@ class ScanWorker(QThread):
                     w_prev, h_prev = self.extra_params.get("preview_size", (1240, 1754))
                     w_scan, h_scan = scanned_img.size
 
-                    crop_x1 = int((x1 / w_prev) * w_scan)
-                    crop_y1 = int((y1 / h_prev) * h_scan)
-                    crop_x2 = int((x2 / w_prev) * w_scan)
-                    crop_y2 = int((y2 / h_prev) * h_scan)
+                    crop_x1 = max(0, int((x1 / w_prev) * w_scan))
+                    crop_y1 = max(0, int((y1 / h_prev) * h_scan))
+                    crop_x2 = min(w_scan, int((x2 / w_prev) * w_scan))
+                    crop_y2 = min(h_scan, int((y2 / h_prev) * h_scan))
 
-                    scanned_img = scanned_img.crop((crop_x1, crop_y1, crop_x2, crop_y2))
+                    if crop_x2 > crop_x1 and crop_y2 > crop_y1:
+                        scanned_img = scanned_img.crop((crop_x1, crop_y1, crop_x2, crop_y2))
 
                 if scanned_img is not None:
                     scanned_img = scanned_img.copy()
@@ -536,7 +578,9 @@ class ScanWorker(QThread):
                     pass
 
     def run_demo_mode(self):
-        if self.action_type == 'preview':
+        if self.action_type == 'reset_duplex':
+            self.finished.emit(('reset_duplex', True))
+        elif self.action_type == 'preview':
             img = Image.new("RGB", (1240, 1754), color=(255, 255, 255))
             self.finished.emit(('preview', img))
         elif self.action_type == 'single_page':
@@ -566,6 +610,7 @@ class ScanWorker(QThread):
 class SaveWorker(QThread):
     progress = pyqtSignal(int, str)
     finished = pyqtSignal(str)
+    canceled = pyqtSignal()
     error = pyqtSignal(str)
 
     def __init__(self, scanned_pages, file_path, selected_filter, dpi_val, chk_ocr, has_pypdf):
@@ -587,10 +632,17 @@ class SaveWorker(QThread):
                     if self.has_pypdf:
                         writer = PdfWriter()
                         for idx, img in enumerate(self.scanned_pages):
+                            if self.isInterruptionRequested():
+                                self.canceled.emit()
+                                return
                             self.progress.emit(idx + 1, f"Führe OCR aus (Seite {idx + 1} von {total})...")
                             pdf_bytes = run_native_ocr_pdf(img, lang="deu+eng")
                             reader = PdfReader(io.BytesIO(pdf_bytes))
                             writer.add_page(reader.pages[0])
+
+                        if self.isInterruptionRequested():
+                            self.canceled.emit()
+                            return
 
                         self.progress.emit(total, "Speichere PDF-Dokument...")
                         with open(self.file_path, "wb") as f:
@@ -617,6 +669,9 @@ class SaveWorker(QThread):
                     )
             else:
                 for idx, img in enumerate(self.scanned_pages):
+                    if self.isInterruptionRequested():
+                        self.canceled.emit()
+                        return
                     self.progress.emit(idx + 1, f"Speichere Bild {idx + 1} von {total}...")
                     out_path = f"{base}_{idx+1}{ext}" if total > 1 else self.file_path
                     if ext.lower() in [".jpg", ".jpeg"]:
@@ -828,9 +883,6 @@ class ImageProcessor:
                 M = cv2.getPerspectiveTransform(rect_pts, dst_pts)
                 warped = cv2.warpPerspective(cv_img, M, (maxWidth, maxHeight))
 
-                if maxWidth > maxHeight:
-                    warped = cv2.rotate(warped, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
                 photo_pil = Image.fromarray(cv2.cvtColor(warped, cv2.COLOR_BGR2RGB))
                 extracted_photos.append(photo_pil)
 
@@ -945,17 +997,20 @@ class PreviewGraphicsView(QGraphicsView):
         self.start_point = None
         self.is_drawing = False
 
-    def set_image(self, pil_image):
+    def clear_view(self):
+        """Setzt die Szene samt aller Item-Referenzen sauber zurück."""
         self.scene.clear()
+        self.pixmap_item = None
         self.selection_item = None
+        self.start_point = None
+        self.is_drawing = False
+
+    def set_image(self, pil_image):
+        self.clear_view()
         if not pil_image:
             return
 
-        rgb_img = pil_image.convert("RGBA")
-        im_data = rgb_img.tobytes("raw", "RGBA")
-        qim = QImage(im_data, rgb_img.width, rgb_img.height, QImage.Format.Format_RGBA8888)
-        pixmap = QPixmap.fromImage(qim)
-
+        pixmap = pil_to_qpixmap(pil_image)
         self.pixmap_item = QGraphicsPixmapItem(pixmap)
         self.scene.addItem(self.pixmap_item)
         self.scene.setSceneRect(QRectF(pixmap.rect()))
@@ -979,7 +1034,7 @@ class PreviewGraphicsView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self.is_drawing and self.start_point:
+        if self.is_drawing and self.start_point and self.pixmap_item:
             current_pos = self.mapToScene(event.pos())
             rect = QRectF(self.start_point, current_pos).normalized()
             rect = rect.intersected(self.pixmap_item.boundingRect())
@@ -1002,8 +1057,33 @@ class PreviewGraphicsView(QGraphicsView):
         if self.selection_item and self.pixmap_item:
             rect = self.selection_item.mapToScene(self.selection_item.rect()).boundingRect()
             rect = rect.intersected(self.pixmap_item.boundingRect())
-            return (int(rect.left()), int(rect.top()), int(rect.right()), int(rect.bottom()))
+            if rect.width() > 2 and rect.height() > 2:
+                return (int(rect.left()), int(rect.top()), int(rect.right()), int(rect.bottom()))
         return None
+
+
+class ThumbnailListWidget(QListWidget):
+    """QListWidget mit Drag-&-Drop-Unterstützung zur Neusortierung von Seiten."""
+    pages_reordered = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def dropEvent(self, event):
+        super().dropEvent(event)
+        new_order = []
+        for i in range(self.count()):
+            item = self.item(i)
+            orig_idx = item.data(Qt.ItemDataRole.UserRole)
+            if orig_idx is not None:
+                new_order.append(int(orig_idx))
+        if len(new_order) == self.count():
+            self.pages_reordered.emit(new_order)
 
 
 class ScannerApp(QMainWindow):
@@ -1021,6 +1101,7 @@ class ScannerApp(QMainWindow):
         self.active_worker = None
         self.save_worker = None
         self.progress_dialog = None
+        self._background_workers = []
 
         self.init_ui()
 
@@ -1063,6 +1144,7 @@ class ScannerApp(QMainWindow):
         self.chk_duplex.setToolTip(
             "Nutzt Hardware-Duplex (falls vom Scanner unterstützt) oder führt durch manuelles Wenden des Stapels."
         )
+        self.chk_duplex.toggled.connect(self.on_duplex_toggled)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Farbe", "color")
@@ -1144,7 +1226,7 @@ class ScannerApp(QMainWindow):
         self.btn_add_page.setStyleSheet(
             button_style + "font-weight: bold; background-color: #0078D7; color: white; padding-top: 10px; padding-bottom: 10px;"
         )
-        self.btn_add_page.clicked.connect(self.start_scan_process)
+        self.btn_add_page.clicked.connect(lambda: self.start_scan_process(0))
 
         self.lbl_page_count = QLabel("Gescannte Seiten: 0")
         self.lbl_page_count.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -1178,7 +1260,7 @@ class ScannerApp(QMainWindow):
                 }
             """
         )
-        self.btn_quit.clicked.connect(self.quit_application)
+        self.btn_quit.clicked.connect(self.close)
 
         scan_layout.addWidget(self.btn_preview)
         scan_layout.addWidget(self.btn_add_page)
@@ -1204,11 +1286,37 @@ class ScannerApp(QMainWindow):
         lbl_thumbs = QLabel("Seitenübersicht")
         lbl_thumbs.setStyleSheet("font-weight: bold; padding: 4px;")
 
-        self.thumbnail_list = QListWidget()
+        # Werkzeugleiste für Seitenreihenfolge & Drehung
+        thumb_tools_layout = QHBoxLayout()
+        thumb_tools_layout.setContentsMargins(2, 0, 2, 2)
+        thumb_tools_layout.setSpacing(3)
+
+        self.btn_move_up = QPushButton("↑")
+        self.btn_move_up.setToolTip("Ausgewählte Seite nach oben verschieben")
+        self.btn_move_up.setFixedWidth(28)
+        self.btn_move_up.clicked.connect(self.move_selected_page_up)
+
+        self.btn_move_down = QPushButton("↓")
+        self.btn_move_down.setToolTip("Ausgewählte Seite nach unten verschieben")
+        self.btn_move_down.setFixedWidth(28)
+        self.btn_move_down.clicked.connect(self.move_selected_page_down)
+
+        self.btn_reverse_order = QPushButton("⇅ Umkehren")
+        self.btn_reverse_order.setToolTip("Komplette Seitenreihenfolge umkehren (z. B. falsch herum eingelegter Stapel)")
+        self.btn_reverse_order.clicked.connect(self.reverse_page_order)
+
+        thumb_tools_layout.addWidget(self.btn_move_up)
+        thumb_tools_layout.addWidget(self.btn_move_down)
+        thumb_tools_layout.addWidget(self.btn_reverse_order)
+
+        self.thumbnail_list = ThumbnailListWidget()
         self.thumbnail_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.thumbnail_list.setIconSize(QSize(90, 120))
         self.thumbnail_list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.thumbnail_list.setFixedWidth(150)
+        self.thumbnail_list.setFixedWidth(160)
+        self.thumbnail_list.setToolTip(
+            "Rechtsklick: 90° / 180° drehen oder verschieben\nDrag & Drop: Seiten neu anordnen"
+        )
         self.thumbnail_list.setStyleSheet("""
             QListWidget {
                 background-color: #1E1E1E;
@@ -1228,25 +1336,46 @@ class ScannerApp(QMainWindow):
             }
         """)
         self.thumbnail_list.itemClicked.connect(self.on_thumbnail_clicked)
+        self.thumbnail_list.pages_reordered.connect(self.on_pages_reordered)
         self.thumbnail_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.thumbnail_list.customContextMenuRequested.connect(self.show_thumbnail_context_menu)
 
         thumb_layout.addWidget(lbl_thumbs)
+        thumb_layout.addLayout(thumb_tools_layout)
         thumb_layout.addWidget(self.thumbnail_list)
 
         right_splitter.addWidget(thumb_container)
-        right_splitter.setSizes([700, 160])
+        right_splitter.setSizes([700, 170])
 
         main_layout.addWidget(sidebar_widget)
         main_layout.addWidget(right_splitter)
 
         self.load_profile(self.profile_combo.currentText())
 
+    def _device_preference_score(self, dev):
+        """Bewertet Geräte-Einträge so, dass z. B. 'RICOH' (Großschreibung) gegenüber 'Ricoh' bevorzugt wird."""
+        if not dev:
+            return (-1, 0)
+        vendor = str(dev[1]) if len(dev) > 1 and dev[1] else ""
+        model = str(dev[2]) if len(dev) > 2 and dev[2] else ""
+        dev_id = str(dev[0]) if len(dev) > 0 and dev[0] else ""
+        combined = f"{vendor} {model}".strip()
+        upper_count = sum(1 for ch in combined if ch.isupper())
+        is_escl = 1 if is_escl_device(dev) else 0
+        # Bevorzuge eSCL und Einträge mit mehr Großbuchstaben (z. B. RICOH statt Ricoh)
+        return (is_escl, upper_count, len(dev_id))
+
     def _select_preferred_device_index(self):
-        for idx, dev in enumerate(self.devices):
-            if is_escl_device(dev):
-                return idx
-        return 0 if self.devices else -1
+        if not self.devices:
+            return -1
+        best_idx = 0
+        best_score = self._device_preference_score(self.devices[0])
+        for idx in range(1, len(self.devices)):
+            score = self._device_preference_score(self.devices[idx])
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        return best_idx
 
     def populate_devices(self):
         self.device_combo.clear()
@@ -1261,6 +1390,15 @@ class ScannerApp(QMainWindow):
                     label = f"eSCL {label}".strip()
                 if not label:
                     label = str(dev_id)
+
+                # Kennzeichnung bei mehrfach auftretendem identischem Namen/ID
+                same_name_count = sum(
+                    1 for other in self.devices
+                    if f"{other[1] if len(other) > 1 and other[1] else ''} {other[2] if len(other) > 2 and other[2] else ''}".strip().lower()
+                    == f"{vendor} {model}".strip().lower()
+                )
+                if same_name_count > 1:
+                    label = f"{label}  [{dev_id}]"
 
                 self.device_combo.addItem(label, dev_id)
 
@@ -1286,6 +1424,27 @@ class ScannerApp(QMainWindow):
         else:
             self.btn_preview.setEnabled(True)
             self.btn_preview.setToolTip("")
+
+    def on_duplex_toggled(self, checked: bool):
+        if not checked:
+            dev_name = self.device_combo.currentData()
+            if dev_name:
+                current_src = str(self.source_combo.currentData() or self.source_combo.currentText() or "Flatbed")
+                reset_worker = ScanWorker(
+                    action_type='reset_duplex',
+                    device_name=dev_name,
+                    options={"source": "ADF", "target_source": current_src, "duplex": False}
+                )
+                self._background_workers.append(reset_worker)
+                reset_worker.finished.connect(
+                    lambda _res, w=reset_worker: self._background_workers.remove(w)
+                    if w in self._background_workers else None
+                )
+                reset_worker.error.connect(
+                    lambda _err, w=reset_worker: self._background_workers.remove(w)
+                    if w in self._background_workers else None
+                )
+                reset_worker.start()
 
     def load_profile(self, profile_name):
         if profile_name in self.profiles:
@@ -1379,6 +1538,30 @@ class ScannerApp(QMainWindow):
         }
 
         if "ADF" in src or "FEEDER" in src:
+            if manual_pass == 0 and dev_name:
+                current_idx = self.device_combo.currentIndex()
+                if 0 <= current_idx < len(self.devices):
+                    cur_dev = self.devices[current_idx]
+                    cur_vendor = str(cur_dev[1]) if len(cur_dev) > 1 and cur_dev[1] else ""
+                    cur_model = str(cur_dev[2]) if len(cur_dev) > 2 and cur_dev[2] else ""
+                    cur_key = f"{cur_vendor} {cur_model}".strip()
+                    if cur_key and cur_key != cur_key.upper():
+                        for other in self.devices:
+                            if other is cur_dev:
+                                continue
+                            o_vendor = str(other[1]) if len(other) > 1 and other[1] else ""
+                            o_model = str(other[2]) if len(other) > 2 and other[2] else ""
+                            o_key = f"{o_vendor} {o_model}".strip()
+                            if o_key.lower() == cur_key.lower() and o_key == o_key.upper():
+                                QMessageBox.information(
+                                    self,
+                                    "Hinweis zur Scanner-Variante",
+                                    f"Du nutzt aktuell '{cur_key}'. Bei einigen SANE/eSCL-Einträgen "
+                                    f"erkennt der ADF-Scan nur eine Seite – für mehrseitige ADF- und Duplex-Scans "
+                                    f"wird '{o_key}' empfohlen."
+                                )
+                                break
+
             extra_params = {
                 "preview_img": self.preview_pil_image,
                 "manual_pass": manual_pass
@@ -1429,6 +1612,9 @@ class ScannerApp(QMainWindow):
     def on_scan_worker_finished(self, result_data):
         self.set_ui_busy(False)
         action_type, data = result_data
+
+        if action_type == 'reset_duplex':
+            return
 
         if action_type == 'preview':
             self.preview_pil_image = data
@@ -1568,12 +1754,11 @@ class ScannerApp(QMainWindow):
     def add_thumbnail_item(self, pil_img):
         thumb = pil_img.copy()
         thumb.thumbnail((120, 160))
-        rgba_img = thumb.convert("RGBA")
-        im_data = rgba_img.tobytes("raw", "RGBA")
-        qim = QImage(im_data, rgba_img.width, rgba_img.height, QImage.Format.Format_RGBA8888)
-        pixmap = QPixmap.fromImage(qim)
+        pixmap = pil_to_qpixmap(thumb)
 
-        item = QListWidgetItem(QIcon(pixmap), f"Seite {self.thumbnail_list.count() + 1}")
+        idx = self.thumbnail_list.count()
+        item = QListWidgetItem(QIcon(pixmap), f"Seite {idx + 1}")
+        item.setData(Qt.ItemDataRole.UserRole, idx)
         self.thumbnail_list.addItem(item)
 
     def refresh_thumbnails(self):
@@ -1581,12 +1766,10 @@ class ScannerApp(QMainWindow):
         for idx, img in enumerate(self.scanned_pages):
             thumb = img.copy()
             thumb.thumbnail((120, 160))
-            rgba_img = thumb.convert("RGBA")
-            im_data = rgba_img.tobytes("raw", "RGBA")
-            qim = QImage(im_data, rgba_img.width, rgba_img.height, QImage.Format.Format_RGBA8888)
-            pixmap = QPixmap.fromImage(qim)
+            pixmap = pil_to_qpixmap(thumb)
 
             item = QListWidgetItem(QIcon(pixmap), f"Seite {idx + 1}")
+            item.setData(Qt.ItemDataRole.UserRole, idx)
             self.thumbnail_list.addItem(item)
 
     def on_thumbnail_clicked(self, item):
@@ -1602,22 +1785,105 @@ class ScannerApp(QMainWindow):
         row = self.thumbnail_list.row(item)
         menu = QMenu(self)
 
-        action_rotate = QAction("90° im Uhrzeigersinn drehen", self)
-        action_rotate.triggered.connect(lambda: self.rotate_page(row))
+        action_rotate_90 = QAction("90° im Uhrzeigersinn drehen", self)
+        action_rotate_90.triggered.connect(lambda: self.rotate_page(row, 90))
+
+        action_rotate_180 = QAction("180° drehen (auf den Kopf stellen)", self)
+        action_rotate_180.triggered.connect(lambda: self.rotate_page(row, 180))
+
+        action_rotate_270 = QAction("90° gegen den Uhrzeigersinn drehen", self)
+        action_rotate_270.triggered.connect(lambda: self.rotate_page(row, 270))
+
+        menu.addAction(action_rotate_90)
+        menu.addAction(action_rotate_180)
+        menu.addAction(action_rotate_270)
+        menu.addSeparator()
+
+        action_move_up = QAction("Nach oben verschieben", self)
+        action_move_up.setEnabled(row > 0)
+        action_move_up.triggered.connect(lambda: self.move_page(row, row - 1))
+
+        action_move_down = QAction("Nach unten verschieben", self)
+        action_move_down.setEnabled(row < len(self.scanned_pages) - 1)
+        action_move_down.triggered.connect(lambda: self.move_page(row, row + 1))
+
+        action_move_to = QAction("An Position verschieben...", self)
+        action_move_to.setEnabled(len(self.scanned_pages) > 1)
+        action_move_to.triggered.connect(lambda: self.prompt_move_page(row))
+
+        menu.addAction(action_move_up)
+        menu.addAction(action_move_down)
+        menu.addAction(action_move_to)
+        menu.addSeparator()
 
         action_delete = QAction("Seite löschen", self)
         action_delete.triggered.connect(lambda: self.delete_page(row))
-
-        menu.addAction(action_rotate)
         menu.addAction(action_delete)
+
         menu.exec(self.thumbnail_list.mapToGlobal(pos))
 
-    def rotate_page(self, row):
+    def rotate_page(self, row, angle=90):
         if 0 <= row < len(self.scanned_pages):
-            self.scanned_pages[row] = self.scanned_pages[row].rotate(-90, expand=True)
+            if angle == 180:
+                self.scanned_pages[row] = self.scanned_pages[row].rotate(180, expand=True)
+            elif angle == 270:
+                self.scanned_pages[row] = self.scanned_pages[row].rotate(90, expand=True)
+            else:
+                self.scanned_pages[row] = self.scanned_pages[row].rotate(-90, expand=True)
             self.refresh_thumbnails()
             self.preview_view.set_image(self.scanned_pages[row])
             self.thumbnail_list.setCurrentRow(row)
+
+    def move_page(self, from_row, to_row):
+        if 0 <= from_row < len(self.scanned_pages) and 0 <= to_row < len(self.scanned_pages) and from_row != to_row:
+            page = self.scanned_pages.pop(from_row)
+            self.scanned_pages.insert(to_row, page)
+            self.refresh_thumbnails()
+            self.thumbnail_list.setCurrentRow(to_row)
+            self.preview_view.set_image(self.scanned_pages[to_row])
+
+    def move_selected_page_up(self):
+        row = self.thumbnail_list.currentRow()
+        if row > 0:
+            self.move_page(row, row - 1)
+
+    def move_selected_page_down(self):
+        row = self.thumbnail_list.currentRow()
+        if 0 <= row < len(self.scanned_pages) - 1:
+            self.move_page(row, row + 1)
+
+    def prompt_move_page(self, row):
+        total = len(self.scanned_pages)
+        if total <= 1:
+            return
+        new_pos, ok = QInputDialog.getInt(
+            self,
+            "Seite verschieben",
+            f"Neue Position für Seite {row + 1} (1 bis {total}):",
+            value=row + 1,
+            min=1,
+            max=total
+        )
+        if ok:
+            self.move_page(row, new_pos - 1)
+
+    def reverse_page_order(self):
+        if len(self.scanned_pages) > 1:
+            current_row = self.thumbnail_list.currentRow()
+            self.scanned_pages.reverse()
+            self.refresh_thumbnails()
+            new_row = (len(self.scanned_pages) - 1 - current_row) if current_row >= 0 else 0
+            self.thumbnail_list.setCurrentRow(new_row)
+            self.preview_view.set_image(self.scanned_pages[new_row])
+
+    def on_pages_reordered(self, new_order):
+        if len(new_order) == len(self.scanned_pages) and sorted(new_order) == list(range(len(self.scanned_pages))):
+            current_row = self.thumbnail_list.currentRow()
+            self.scanned_pages = [self.scanned_pages[idx] for idx in new_order]
+            self.refresh_thumbnails()
+            if 0 <= current_row < len(self.scanned_pages):
+                self.thumbnail_list.setCurrentRow(current_row)
+                self.preview_view.set_image(self.scanned_pages[current_row])
 
     def delete_page(self, row):
         if 0 <= row < len(self.scanned_pages):
@@ -1629,7 +1895,7 @@ class ScannerApp(QMainWindow):
                 self.thumbnail_list.setCurrentRow(new_row)
                 self.preview_view.set_image(self.scanned_pages[new_row])
             else:
-                self.preview_view.scene.clear()
+                self.preview_view.clear_view()
 
     def save_final_document(self):
         if not self.scanned_pages:
@@ -1674,7 +1940,7 @@ class ScannerApp(QMainWindow):
         self.progress_dialog.setValue(0)
 
         self.save_worker = SaveWorker(
-            scanned_pages=self.scanned_pages,
+            scanned_pages=list(self.scanned_pages),
             file_path=file_path,
             selected_filter=selected_filter,
             dpi_val=dpi_val,
@@ -1683,6 +1949,7 @@ class ScannerApp(QMainWindow):
         )
         self.save_worker.progress.connect(self.on_save_progress)
         self.save_worker.finished.connect(self.on_save_finished)
+        self.save_worker.canceled.connect(self.on_save_canceled)
         self.save_worker.error.connect(self.on_save_error)
 
         self.progress_dialog.canceled.connect(self.save_worker.requestInterruption)
@@ -1700,6 +1967,12 @@ class ScannerApp(QMainWindow):
         QMessageBox.information(self, "Erfolg", msg)
         self.reset_pages()
 
+    def on_save_canceled(self):
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
+        QMessageBox.information(self, "Abgebrochen", "Der Speichervorgang wurde abgebrochen.")
+
     def on_save_error(self, err_msg):
         if self.progress_dialog:
             self.progress_dialog.close()
@@ -1710,11 +1983,20 @@ class ScannerApp(QMainWindow):
         self.scanned_pages.clear()
         self.manual_duplex_front_pages.clear()
         self.preview_pil_image = None
-        self.preview_view.scene.clear()
+        self.preview_view.clear_view()
         self.thumbnail_list.clear()
         self.lbl_page_count.setText("Gescannte Seiten: 0")
 
-    def quit_application(self):
+    def closeEvent(self, event):
+        if (self.active_worker and self.active_worker.isRunning()) or (self.save_worker and self.save_worker.isRunning()):
+            QMessageBox.warning(
+                self,
+                "Vorgang läuft noch",
+                "Bitte warte, bis der aktuelle Scan- oder Speichervorgang abgeschlossen ist."
+            )
+            event.ignore()
+            return
+
         if self.scanned_pages:
             reply = QMessageBox.question(
                 self,
@@ -1724,38 +2006,14 @@ class ScannerApp(QMainWindow):
                 QMessageBox.StandardButton.No
             )
             if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
                 return
 
         try:
             sane.exit()
         except Exception:
             pass
-
-        QApplication.quit()
-
-    def closeEvent(self, event):
-        if self.scanned_pages:
-            reply = QMessageBox.question(
-                self,
-                "Anwendung beenden",
-                f"Es befinden sich noch {len(self.scanned_pages)} ungespeicherte Seite(n) im Speicher.\nMöchtest du wirklich beenden?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                try:
-                    sane.exit()
-                except Exception:
-                    pass
-                event.accept()
-            else:
-                event.ignore()
-        else:
-            try:
-                sane.exit()
-            except Exception:
-                pass
-            event.accept()
+        event.accept()
 
 
 if __name__ == "__main__":
