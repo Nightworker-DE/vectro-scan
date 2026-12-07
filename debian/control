@@ -23,4 +23,8 @@ Depends: ${misc:Depends},
          tesseract-ocr,
          tesseract-ocr-deu,
          tesseract-ocr-eng
-Description: Scanner App für Linux
+Description: Vectro Scan ist eine moderne, benutzerfreundliche Desktop-Scananwendung
+ für Linux auf Basis von Python, PyQt6 und SANE. Sie richtet sich an Anwender,
+ die sowohl alltägliche Dokumente (inkl. ADF-Stapelverarbeitung, Duplex und
+ Texterkennung/OCR) als auch Fotos oder Negative/Dias unkompliziert digitalisieren
+ möchten.

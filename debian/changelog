@@ -1,3 +1,10 @@
+vectro (1.1.2) unstable; urgency=medium
+
+  * Bugfixes: (Neu: Kombinierte DPI-Auswahl 100/200/300/600/1200 + manuelle Eingabe).
+
+ -- Nightworker <nightworker@guideos.de>  Mon, 07 Dec 2026 16:00:00 +0200
+
+
 vectro (1.1.0) unstable; urgency=medium
 
   * Bugfixes: (Fix: Automatischer Duplex-Reset beim Abwählen + saubere 90°/180° Drehung & Sortierung).
