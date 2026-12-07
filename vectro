@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =======================================================================
 # Titel:     Vectro - Scan
-# Version:   1.0.10 (Fix: Automatischer Duplex-Reset beim Abwählen + saubere 90°/180° Drehung & Sortierung)
+# Version:   1.1.2 (Neu: Kombinierte DPI-Auswahl 100/200/300/600/1200 + manuelle Eingabe)
 # Autor:     Nightworker / Gemini
 # =======================================================================
 import sys
@@ -1151,16 +1151,22 @@ class ScannerApp(QMainWindow):
         self.mode_combo.addItem("Graustufen", "gray")
         self.mode_combo.addItem("Schwarz/Weiß (Lineart)", "lineart")
 
-        self.dpi_spin = QSpinBox()
-        self.dpi_spin.setRange(75, 4800)
-        self.dpi_spin.setSingleStep(150)
-        self.dpi_spin.setSuffix(" DPI")
+        self.dpi_combo = QComboBox()
+        self.dpi_combo.setEditable(True)
+        self.dpi_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        for preset_dpi in (100, 200, 300, 600, 1200):
+            self.dpi_combo.addItem(f"{preset_dpi} DPI", preset_dpi)
+        self.dpi_combo.setToolTip(
+            "Standard-Auflösung wählen (100, 200, 300, 600, 1200 DPI) oder eigenen Wert (75–4800) eintippen."
+        )
+        if self.dpi_combo.lineEdit():
+            self.dpi_combo.lineEdit().editingFinished.connect(self._normalize_dpi_input)
 
         hw_layout.addRow("Scanner:", self.device_combo)
         hw_layout.addRow("Quelle:", self.source_combo)
         hw_layout.addRow("", self.chk_duplex)
         hw_layout.addRow("Modus:", self.mode_combo)
-        hw_layout.addRow("Auflösung:", self.dpi_spin)
+        hw_layout.addRow("Auflösung:", self.dpi_combo)
         hw_group.setLayout(hw_layout)
         sidebar_layout.addWidget(hw_group)
 
@@ -1446,10 +1452,33 @@ class ScannerApp(QMainWindow):
                 )
                 reset_worker.start()
 
+    def get_dpi_value(self) -> int:
+        text = self.dpi_combo.currentText().strip()
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits:
+            val = int(digits)
+            return max(75, min(4800, val))
+        data = self.dpi_combo.currentData()
+        if isinstance(data, int):
+            return max(75, min(4800, data))
+        return 300
+
+    def set_dpi_value(self, dpi: int):
+        val = max(75, min(4800, int(dpi)))
+        idx = self.dpi_combo.findData(val)
+        if idx >= 0:
+            self.dpi_combo.setCurrentIndex(idx)
+        else:
+            self.dpi_combo.setEditText(f"{val} DPI")
+
+    def _normalize_dpi_input(self):
+        val = self.get_dpi_value()
+        self.set_dpi_value(val)
+
     def load_profile(self, profile_name):
         if profile_name in self.profiles:
             p = self.profiles[profile_name]
-            self.dpi_spin.setValue(p.get("dpi", 300))
+            self.set_dpi_value(p.get("dpi", 300))
 
             idx_mode = self.mode_combo.findData(p.get("mode", "color"))
             if idx_mode >= 0:
@@ -1478,7 +1507,7 @@ class ScannerApp(QMainWindow):
         name, ok = QInputDialog.getText(self, "Profil speichern", "Name für das neue Profil:")
         if ok and name:
             self.profiles[name] = {
-                "dpi": self.dpi_spin.value(),
+                "dpi": self.get_dpi_value(),
                 "mode": self.mode_combo.currentData(),
                 "source": self.source_combo.currentData() or self.source_combo.currentText(),
                 "duplex": self.chk_duplex.isChecked(),
@@ -1532,7 +1561,7 @@ class ScannerApp(QMainWindow):
             "mode": self.mode_combo.currentData(),
             "source": str(self.source_combo.currentData() or self.source_combo.currentText()),
             "duplex": self.chk_duplex.isChecked(),
-            "dpi": self.dpi_spin.value(),
+            "dpi": self.get_dpi_value(),
             "offset_x": self.spin_offset_x.value(),
             "offset_y": self.spin_offset_y.value()
         }
@@ -1930,7 +1959,7 @@ class ScannerApp(QMainWindow):
                 ext = ".pdf"
             file_path = base + ext
 
-        dpi_val = (float(self.dpi_spin.value()), float(self.dpi_spin.value()))
+        dpi_val = (float(self.get_dpi_value()), float(self.get_dpi_value()))
         total_pages = len(self.scanned_pages)
 
         self.progress_dialog = QProgressDialog("Dokument wird gespeichert...", "Abbrechen", 0, total_pages, self)
